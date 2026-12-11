@@ -7,21 +7,27 @@ from pyspark.ml.evaluation import RegressionEvaluator
 import tempfile
 
 def run(n=1000000,seed=42):
-    spark=SparkSession.builder.master('local[2]').appName('MediaPipeline').getOrCreate()
+    spark=SparkSession.builder.master('local[2]').appName('MediaPipeline').config('spark.sql.shuffle.partitions','8').getOrCreate()
     start=time.perf_counter()
     try:
         raw=spark.range(n).withColumn('platform',F.when(F.col('id')%2==0,'TV').otherwise('OTT')).withColumn('age',18+F.col('id')%60).withColumn('minutes',10+F.col('age')*2+F.rand(seed)*30)
         clean=raw.dropDuplicates(['id']).filter('minutes >= 0 AND age >= 18').cache()
+        count=clean.count()
         clean.createOrReplaceTempView('media')
         summary=spark.sql('SELECT platform, COUNT(*) AS events, AVG(minutes) AS avg_minutes FROM media GROUP BY platform').toPandas()
         features=VectorAssembler(inputCols=['age'],outputCol='features').transform(clean)
-        train,test=features.randomSplit([.8,.2],seed)
-        model=LinearRegression(labelCol='minutes').fit(train)
-        rmse=RegressionEvaluator(labelCol='minutes',metricName='rmse').evaluate(model.transform(test))
+        train=features.filter(F.pmod(F.xxhash64('id',F.lit(seed)),F.lit(10))<8).cache()
+        test=features.filter(F.pmod(F.xxhash64('id',F.lit(seed)),F.lit(10))>=8).cache()
+        train.count()
+        test.count()
+        model=LinearRegression(labelCol='minutes',fitIntercept=True,solver='normal').fit(train)
+        evaluator=RegressionEvaluator(labelCol='minutes',metricName='rmse')
+        rmse=evaluator.evaluate(model.transform(test))
+        baseline=train.agg(F.avg('minutes')).first()[0]
+        baseline_rmse=evaluator.evaluate(test.withColumn('prediction',F.lit(baseline)))
         with tempfile.TemporaryDirectory() as path:
             model.write().overwrite().save(path+'/model')
             clean.write.mode('overwrite').parquet(path+'/events')
-        count=clean.count()
-        return {'records':count,'rejected':n-count,'rmse':rmse,'seconds':time.perf_counter()-start},summary
+        return {'records':count,'rejected':n-count,'rmse':rmse,'baseline_rmse':baseline_rmse,'seconds':time.perf_counter()-start},summary
     finally:
         spark.stop()
